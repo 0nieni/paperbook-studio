@@ -4,7 +4,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from copy import deepcopy
 from queue import Queue
-from threading import Lock
+from threading import Event, Lock
 
 from PIL import Image
 
@@ -46,7 +46,7 @@ def prepare_script(root, context, beats, index, scene, designs):
     return ed.draft(root,book,index,before_frame=True)
 
 
-def run(root, book, scenes, languages, notice, *, frames_only=False):
+def run(root, book, scenes, languages, notice, *, frames_only=False, with_activities=False):
     """The coordinator alone updates project.json. Workers handle detached scene snapshots."""
     context = {k:book[k] for k in ("profile","pages","regions","creation","languages","voices","tts_model","rsi_prompts") if k in book}
     service = book.get("video_provider","heygen")
@@ -56,7 +56,7 @@ def run(root, book, scenes, languages, notice, *, frames_only=False):
     video_queue = deque()
     video_locks = {}
     errors = []
-    video_failed = False
+    quota = Event()
     compositions = story.Compositions()
     if book.get("pending_source_pdf"):
         for s in book["scenes"]:
@@ -81,25 +81,47 @@ def run(root, book, scenes, languages, notice, *, frames_only=False):
         def has_frame(scene):
             return scene.get("frame") and (root/"assets"/scene["frame"]).is_file()
 
+        def has_video(scene):
+            return scene.get("video") and (root/"assets"/scene["video"]).is_file()
+
+        def needs_locations(scene):
+            if scene.get("video_frame"):
+                return scene.get("spots_frame") != scene["video_frame"]
+            if has_frame(scene) and not has_video(scene) and motion.reference_mode(root,scene,service):
+                return True
+            return bool(scene.get("cue_plan"))
+
         def explain(scene,lang):
+            if not scene.get("script") or needs_locations(scene):
+                return
+            track = scene.get("audio",{}).get(lang)
+            if track and not prod.missing_spot_audio(scene,lang):
+                return
+            track = track or scene.get("narration",{}).get(lang)
+            if not track:
+                return
             submit("voice","explain",scene,prod.add_spot_audio,root,context,deepcopy(scene),lang,
-                   deepcopy(scene["narration"][lang]),progress,lang=lang)
+                   deepcopy(track),progress,lang=lang)
 
         def render(scene,draft,lock):
             def checkpoint():
-                fields = ("task","video","video_seconds","video_source")
+                fields = ("task","video","video_seconds","video_source","video_frame")
                 events.put(("checkpoint",scene,None,{k:deepcopy(draft[k]) for k in fields if k in draft}))
             with lock:
-                motion.animate(root,draft,service,progress,checkpoint)
+                motion.animate(root,draft,service,progress,checkpoint,quota)
 
         video_active = 0
         def next_video():
             nonlocal video_active
-            while video_queue and video_active < video_limit and not video_failed:
+            while video_queue and video_active < video_limit:
                 scene = video_queue.popleft()
                 draft = deepcopy(scene)
                 draft["script"] = draft.get("script") or draft["cue_plan"]
-                key,_,_ = motion.render_recipe(draft,service)
+                try:
+                    key,_,_ = motion.render_recipe(draft,service,motion.reference_mode(root,draft,service))
+                except (ValueError,KeyError,OSError) as error:
+                    errors.append(f"「{scene['title']}」动画 · {error}")
+                    continue
                 submit("video","video",scene,render,scene,draft,video_locks.setdefault(key,Lock()))
                 video_active += 1
 
@@ -108,23 +130,25 @@ def run(root, book, scenes, languages, notice, *, frames_only=False):
                 return
             if scene.get("clean_review") and not scene.get("clean_approved"):
                 raise ValueError("首帧仍有清图复核项，请核对后继续制作。")
-            if not (scene.get("video") and (root/"assets"/scene["video"]).is_file()):
+            reference_pending = not has_video(scene) and motion.reference_mode(root,scene,service)
+            if not has_video(scene):
                 # Pin the recipe before submission, even if a voice track arrives during polling.
                 if motion.pin_duration(scene,prod.languages(book)):
                     prod.write(root,book)
                 video_queue.append(scene)
                 next_video()
-            if scene.get("cue_plan"):
+            if needs_locations(scene) and not reference_pending:
                 submit("spots","spots",scene,ed.locate_spots,root,context,deepcopy(scene))
 
         def dispatch(scene):
             if not frames_only:
                 for lang in languages:
                     if lang in scene.get("audio",{}):
+                        explain(scene,lang)
                         continue
                     if lang not in scene.get("narration",{}):
                         submit("voice","narrate",scene,prod.narrate,root,context,deepcopy(scene),lang,progress,lang=lang)
-                    elif scene.get("script"):
+                    else:
                         explain(scene,lang)
             if has_frame(scene):
                 frame_ready(scene)
@@ -147,12 +171,25 @@ def run(root, book, scenes, languages, notice, *, frames_only=False):
             submit("plan","plan",scene,prepare_script,root,context,beats,index,deepcopy(scene),
                    designs.copy() if scene.get("needs_illustration") else {})
 
+        activities_started = bool(book.get("activities")) or not with_activities
+        def start_activities():
+            nonlocal activities_started
+            if activities_started:
+                return
+            if all(s.get("script") or s.get("cue_plan") for s in book["scenes"]):
+                activities_started = True
+                notice("分镜稿已齐，开始编写并核验全书互动题")
+                snapshot = [{**deepcopy(ed.scene_brief(s)),"script":deepcopy(s.get("script") or s["cue_plan"])}
+                            for s in book["scenes"]]
+                submit("plan","activities",None,ed.make_activities,root,{**context,"scenes":snapshot})
+
         notice(f"已建立 {len(scenes)} 个分镜子任务，开始并行制作")
         for scene in scenes:
             if scene.get("script") or scene.get("cue_plan"):
                 dispatch_ready(scene)
             else:
                 start_plan(scene)
+        start_activities()
         while running:
             stage, scene, lang, item = events.get()
             if stage == "notice":
@@ -167,7 +204,10 @@ def run(root, book, scenes, languages, notice, *, frames_only=False):
                 video_active -= 1
             try:
                 result = item.result()
-                if stage == "plan":
+                if stage == "activities":
+                    book["activities"] = result
+                    prod.write(root,book)
+                elif stage == "plan":
                     # Simultaneous writers may propose the same composition before either is saved.
                     if "visual" in result:
                         visual = result["visual"]
@@ -185,6 +225,7 @@ def run(root, book, scenes, languages, notice, *, frames_only=False):
                         instructions.stamp(scene,book,"story","text2image")
                     prod.write(root,book)
                     dispatch_ready(scene)
+                    start_activities()
                 elif stage == "frame":
                     fields, size = result
                     scene.update(fields)
@@ -197,26 +238,28 @@ def run(root, book, scenes, languages, notice, *, frames_only=False):
                 elif stage == "narrate":
                     scene.setdefault("narration",{})[lang] = result
                     prod.write(root,book)
-                    if scene.get("script"):
-                        explain(scene,lang)
+                    explain(scene,lang)
                 elif stage == "spots":
-                    scene["script"] = result
-                    scene.pop("cue_plan")
+                    prod.record_spots(scene,result)
                     prod.write(root,book)
                     for language in languages:
-                        if language in scene.get("narration",{}) and language not in scene.get("audio",{}):
-                            explain(scene,language)
+                        explain(scene,language)
                 elif stage == "explain":
                     scene.setdefault("audio",{})[lang] = result
-                    scene["narration"].pop(lang,None)
+                    scene.get("narration",{}).pop(lang,None)
                     prod.write(root,book)
                 elif stage == "video":
-                    next_video()
+                    if scene.get("video_frame") and needs_locations(scene):
+                        submit("spots","spots",scene,ed.locate_spots,root,context,deepcopy(scene))
             except Exception as error:
+                if stage == "activities":
+                    errors.append(f"全书互动题 · {error}")
+                    continue
                 labels = {"plan":"编写提示词","frame":"制作首帧","narrate":"朗读","explain":"物品配音","spots":"热点定位","video":"动画"}
                 errors.append(f"「{scene['title']}」{labels[stage]} · {error}")
+            finally:
                 if stage == "video":
-                    video_failed = True
+                    next_video()
     if book.get("pending_source_pdf") and all(not s.get("needs_illustration") for s in book["scenes"]):
         story.finish_source(root,book)
         prod.write(root,book)

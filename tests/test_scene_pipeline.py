@@ -4,9 +4,11 @@ from collections import Counter
 from contextlib import ExitStack
 from pathlib import Path
 import re
+from subprocess import CompletedProcess
 from tempfile import TemporaryDirectory
 from threading import Barrier, Event, Thread
 import time
+import types
 import unittest
 from unittest.mock import patch
 from urllib.request import build_opener, ProxyHandler, Request
@@ -18,6 +20,10 @@ from PIL import Image
 import production
 import providers
 import server
+import editorial
+import motion
+
+REAL_REQUEST = providers.request
 
 
 def pair(s):
@@ -43,6 +49,7 @@ class PipelineTests(unittest.TestCase):
         self.fail_frame = 0
         self.writers = None
         self.submissions = []
+        self.references = {}
         self.query_order = []
         stack.enter_context(patch.object(providers,"request",side_effect=AssertionError("网络必须由测试替身接管")))
         stack.enter_context(patch.object(providers,"ask",side_effect=self.ask))
@@ -121,13 +128,15 @@ class PipelineTests(unittest.TestCase):
                 wav.writeframes(bytes(6400 if lang=="zh" else 9600))
             return stream.getvalue()
 
-    def start_video(self,picture,prompt,seconds,auth):
+    def start_video(self,picture,prompt,seconds,auth,*,references=None,receipt=None):
         i=int(re.search(r"Shot (\d+)",prompt)[1])
         self.assertEqual(auth,"h3")
         self.assertTrue(4 <= seconds <= 15)
         if self.overlap:
             self.assertLess(abs(picture.getpixel((640,360))[0] - i*32),4)
         self.submissions.append(i)
+        if references is not None:
+            self.references[i] = references
         if i==1:
             self.started["video1"].set()
         return str(i)
@@ -227,6 +236,172 @@ class PipelineTests(unittest.TestCase):
         self.assertEqual(sorted(self.submissions),list(range(1,7)))
         self.assertEqual(book["edition"]["animated"],6)
 
+    def test_lost_receipt_only_pauses_that_scene_then_recovers_without_resubmitting(self):
+        self.new_book()
+        def interrupt_one(picture,prompt,seconds,auth,**options):
+            task = self.start_video(picture,prompt,seconds,auth,**options)
+            if task=="1":
+                raise RuntimeError("curl 56")
+            return task
+        with patch.object(providers,"start_video",side_effect=interrupt_one):
+            with self.assertRaisesRegex(RuntimeError,"回执中断"):
+                self.build()
+        book=production.read(self.root)
+        scene=book["scenes"][0]
+        self.assertEqual(scene["task"]["state"],"submitting")
+        self.assertTrue(all(s.get("video") for s in book["scenes"][1:]))
+        with self.assertRaisesRegex(RuntimeError,"回执中断"):
+            self.build()
+        self.assertEqual(sorted(self.submissions),list(range(1,7)))
+        attempt=scene["task"]["attempt"]
+        providers.save_json(self.root/"cache"/f"receipt-{attempt}.json",{"task_id":"1"})
+        self.assertEqual(self.build()["edition"]["animated"],6)
+        self.assertEqual(sorted(self.submissions),list(range(1,7)))
+
+    def test_moderated_and_quota_limited_scenes_publish_with_local_camera(self):
+        self.new_book()
+        second_submitted=Event()
+        def submit(picture,prompt,seconds,auth,**options):
+            task=self.start_video(picture,prompt,seconds,auth,**options)
+            if task=="2":
+                second_submitted.set()
+            if task=="1":
+                self.assertTrue(second_submitted.wait(10))
+                raise providers.ProviderRejected("Token Plan (2056)","2056")
+            return task
+        def poll(task,auth):
+            if task=="2":
+                return {"status":"failed","error":{"code":1027,"message":"output sensitive"}}
+            return self.query_video(task,auth)
+        with patch.object(providers,"start_video",side_effect=submit), patch.object(providers,"query_video",side_effect=poll):
+            book=self.build()
+        self.assertEqual(book["edition"]["animated"],6)
+        fallback=[s for s in book["scenes"] if s["video_source"]["provider"]=="local"]
+        self.assertIn(book["scenes"][0],fallback)
+        for s in fallback:
+            self.assertEqual(s["video_frame"],s["spots_frame"])
+            self.assertTrue((self.root/"assets"/s["video"]).is_file())
+        self.assertEqual(book["scenes"][0]["video_source"]["reason"],"quota")
+        self.assertEqual(book["scenes"][1]["video_source"]["reason"],"moderation")
+        self.assertEqual(book["scenes"][1]["video_source"]["cloud_task_id"],"2")
+        self.assertEqual(self.build()["edition"],book["edition"])
+
+    def test_terminal_quota_does_not_retry_429(self):
+        payload=b'{"error":{"message":"Token Plan (2056)"}}\n429'
+        with patch.object(providers,"request",new=REAL_REQUEST), patch.object(providers,"setting",return_value="test-key"), \
+                patch.object(providers,"run_binary",return_value=CompletedProcess([],0,payload)) as send, \
+                patch.object(providers.time,"sleep") as sleep:
+            with self.assertRaises(providers.ProviderRejected) as rejection:
+                providers.request("MiniMax","https://example.invalid",{})
+        self.assertEqual(rejection.exception.code,"2056")
+        send.assert_called_once()
+        sleep.assert_not_called()
+
+    def test_reload_waits_for_active_books(self):
+        app=types.SimpleNamespace(guard=server.Lock(),working={self.root},updating=True)
+        http=types.SimpleNamespace(studio=app,shutdown=lambda:None)
+        with patch.object(server,"Thread") as restart:
+            server.LocalServer.service_actions(http)
+            restart.assert_not_called()
+            app.working.clear()
+            server.LocalServer.service_actions(http)
+            server.LocalServer.service_actions(http)
+            restart.assert_called_once()
+            restart.return_value.start.assert_called_once()
+
+    def test_bounded_ink_repair_rechecks_and_preserves_protected_art(self):
+        book=self.new_book("pdf")
+        Image.new("RGB",(160,90),"ivory").save(production.art.pagefile(self.root,1))
+        book.update(pages=[{"objects":[]}],regions=[
+            {"id":"r","page":1,"box":[.2,.2,.6,.35],"text":"line","kind":"narration"},
+            {"id":"p","page":1,"box":[.45,.20,.49,.35],"text":"score","kind":"prop"}])
+        scene={"parts":[{"page":1,"box":[0,0,1,1]}]}
+        report={"remaining":[{"id":"r","reason":"一行残字","box":[.4,.22,.5,.30]}]}
+        with patch.object(production.art,"clean_vector_page",return_value=Image.new("RGB",(160,90),"ivory")), \
+                patch.object(production.art,"repair_crop",side_effect=lambda frame,*a:frame), \
+                patch.object(production.art,"restore_print_ink",side_effect=lambda frame,mask:frame) as repair, \
+                patch.object(providers,"ask",side_effect=[report,report,{"remaining":[]}]) as audit:
+            production.clean(self.root,book,scene)
+        self.assertEqual(audit.call_count,3)
+        self.assertEqual(repair.call_count,2)
+        mask=repair.call_args.args[1]
+        self.assertTrue(mask.getpixel((540,180)))
+        self.assertFalse(mask.getpixel((600,180)))
+        self.assertFalse(mask.getpixel((360,180)))
+        self.assertEqual(scene["clean_review"],[])
+
+    def test_cross_page_repair_replaces_only_questions_three_and_four(self):
+        self.new_book("pdf")
+        book=self.build_fixture_for_activities()
+        repair_succeeds=True
+        def broken_evidence(task,ctx,images,tokens):
+            if "两页分镜" in ctx:
+                return {**ctx["原题"],"evidence":[s["id"] for s in ctx["两页分镜"]]} if repair_succeeds else ctx["原题"]
+            result=self.ask(task,ctx,images,tokens)
+            for q in result["quiz"][2:4]:
+                q["evidence"]=["s1"]
+            return result
+        with patch.object(providers,"ask",side_effect=broken_evidence) as author:
+            acts=editorial.make_activities(self.root,book)
+        self.assertEqual(author.call_count,3)
+        self.assertEqual([q["evidence"] for q in acts["quiz"][2:4]],[["s1","s2"]]*2)
+        with patch.object(providers,"ask",side_effect=AssertionError("validated result must be cached")):
+            self.assertEqual(editorial.make_activities(self.root,book),acts)
+        repair_succeeds=False
+        book["profile"]={**book["profile"],"title":"另一本星星"}
+        with patch.object(providers,"ask",side_effect=broken_evidence):
+            fallback=editorial.make_activities(self.root,book)
+        for q in fallback["quiz"][2:4]:
+            self.assertEqual(q["type"],"跨页阅读")
+            self.assertEqual(q["evidence"],["s1","s2"])
+            self.assertIn("star 2",q["explain"]["en"])
+
+    def build_fixture_for_activities(self):
+        scenes=[]
+        for i in (1,2):
+            sc=editorial.validate_script(manuscript(i),{"sources":[]})
+            scenes.append({"id":f"s{i}","summary":f"找到第{i}颗星","title":f"星{i}",
+                           "parts":[{"page":i}],"script":sc})
+        return {"profile":self.profile,"scenes":scenes}
+
+    def test_reuses_cached_h3_video_rejected_by_previous_aspect_check(self):
+        self.new_book()
+        frame = "wide-frame.png"
+        Image.new("RGB", (1344, 768), "blue").save(self.root / "assets" / frame)
+        scene = {"frame": frame, "script": manuscript(1), "planned_video_seconds": 8}
+        key, _, _ = motion.render_recipe(scene, "minimax", True)
+        receipt = {"provider": "minimax", "key": key, "id": "1", "state": "failed",
+                   "mode": "reference", "auth": "h3", "message": motion.LEGACY_ASPECT_REJECTION}
+        scene["task"] = receipt
+        providers.save_json(motion.directory_record(self.root, "minimax", key), receipt)
+        raw = self.root / "cache" / (key + ".mp4")
+        providers.run_binary(["ffmpeg", "-nostdin", "-loglevel", "error", "-f", "lavfi", "-i",
+                              "color=blue:s=1344x768:r=12", "-t", "0.5", "-c:v", "libx264", str(raw)],
+                             check=True, timeout=30)
+
+        motion.animate(self.root, scene, "minimax", lambda message: None, lambda: None)
+
+        self.assertEqual((scene["task"]["state"], scene["task"]["id"]), ("succeeded", "1"))
+        self.assertFalse(self.submissions)
+        self.assertFalse(self.query_order)
+        with Image.open(self.root / "assets" / scene["video_frame"]) as picture:
+            self.assertEqual(picture.size, (1280, 720))
+
+    def test_h3_wide_output_crops_a_four_by_three_clip_to_fill_the_frame(self):
+        self.new_book()
+        raw = self.root / "cache" / "four-by-three.mp4"
+        providers.run_binary(["ffmpeg", "-nostdin", "-loglevel", "error", "-f", "lavfi", "-i",
+                              "color=blue:s=640x480:r=12", "-t", "0.5", "-c:v", "libx264", str(raw)],
+                             check=True, timeout=30)
+
+        target = motion.normalized_film(self.root, raw, "wide-crop", fill_wide=True)
+        frame = motion.extract_video_frame(self.root, target, "wide-crop")
+
+        with Image.open(self.root / "assets" / frame) as picture:
+            self.assertEqual(picture.size, (1280, 720))
+            self.assertGreater(picture.getpixel((5, 360))[2], 200)
+            self.assertGreater(picture.getpixel((1274, 360))[2], 200)
+
     def test_frames_only_and_retry_a_missing_image(self):
         book=self.new_book()
         self.fail_frame=2
@@ -276,6 +451,32 @@ class PipelineTests(unittest.TestCase):
         self.assertEqual(self.calls["pdfplan",1],1)
         self.assertEqual(self.calls["pdfplan",2],1)
         self.assertEqual(len(self.submissions),2)
+        self.assertTrue(self.references)
+        for i in self.references:
+            scene = scenes[i-1]
+            self.assertEqual(scene["video_source"]["ratio"],"16:9")
+            self.assertEqual(scene["spots_frame"],scene["video_frame"])
+            self.assertNotEqual(scene["frame"],scene["video_frame"])
+            edition = self.root/"editions"/book["edition"]["id"]
+            self.assertTrue((edition/"assets"/scene["video_frame"]).is_file())
+
+    def test_empty_or_filtered_spots_keep_the_confirmed_candidates(self):
+        book = self.new_book()
+        frame = self.root/"assets"/"frame.png"
+        Image.new("RGB",(1280,720),"blue").save(frame)
+        raw = manuscript(1)
+        raw["spots"] = []
+        scene = {"summary":"找星星","sources":[],"frame":frame.name,
+                 "script":editorial.validate_script(raw,{"sources":[]}),"spot_targets":[]}
+        self.assertEqual(editorial.locate_spots(self.root,book,scene)["spots"],[])
+        candidate = {"id":"h7","box":[.1,.2,.3,.4],"label":pair("星星"),"explain":pair("跟着星星找回家。")}
+        scene["spot_targets"] = [candidate]
+        with patch.object(providers,"ask",side_effect=[
+            {"spots":[{"id":"h8","box":[.1,.1,.2,.2]}]},
+            {"spots":[{"id":"h7","box":[.4,.5,.6,.7],"explain":pair("其他讲解")}]},
+        ]):
+            script = editorial.locate_spots(self.root,book,scene)
+        self.assertEqual(script["spots"],[{**candidate,"box":[.4,.5,.6,.7]}])
 
     def test_unapproved_pdf_frame_only_pauses_its_own_animation(self):
         self.new_book("pdf")

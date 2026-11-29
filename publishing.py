@@ -43,9 +43,16 @@ def publish(root,book,scenes,partial,proof=False):
     for s in scenes:
         if not s.get("frame") or not s.get("script") or (not proof and not s.get("video")) or not all(l in s.get("audio",{}) for l in enabled):
             raise ValueError(f"「{s['title']}」还缺首帧、动画或配音。")
+        if s.get("video_frame") and s.get("spots_frame") != s["video_frame"]:
+            raise ValueError(f"请先完成「{s['title']}」补全画面的热点定位。")
     acts=book.get("activities") if not partial else None
     if not partial and not acts:
         raise ValueError("请先生成全书的观察题、问答与小测。")
+    if acts and acts.get("observation"):
+        observation = acts["observation"]
+        if not any(s["id"] == observation["scene"] and any(h["id"] == observation["spot"] for h in s["script"]["spots"])
+                   for s in scenes):
+            acts = {**acts,"observation":None}
     if acts and any(not all(l in book["faq_audio"].get(f["id"],{}) for l in enabled) for f in acts["faq"]):
         raise ValueError("请在全书范围执行配音，补齐问答讲解。")
     order=[s["id"] for s in scenes]
@@ -57,11 +64,12 @@ def publish(root,book,scenes,partial,proof=False):
     files=set()
     for s in scenes:
         sc={k:s[k] for k in ("id","frame","script","audio")}
+        sc["frame"] = s.get("video_frame") or s["frame"]
         sc["video"]=s.get("video") or None
         sc["animation_model"]=(s.get("video_source") or {}).get("model",api.VIDEO) if sc["video"] else None
         sc["pages"]=list(dict.fromkeys(p["page"] for p in s["parts"]))
         model["scenes"].append(sc)
-        files.add(s["frame"])
+        files.add(sc["frame"])
         if sc["video"]:
             files.add(sc["video"])
         for track in s["audio"].values():

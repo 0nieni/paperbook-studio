@@ -94,7 +94,7 @@ def edit(root,book,body):
         geometry=parts!=was.get("parts") or current_regions!=prior_regions
         if geometry:
             s.get("rsi_used",{}).pop("text2image",None)
-            for key in ("frame","original","clean_review","clean_approved"):
+            for key in ("frame","original","clean_review","clean_approved","reclean_on_refresh"):
                 s.pop(key,None)
         elif was.get("clean_review") and inp.get("clean_approved") is True:
             s["clean_approved"]=True
@@ -110,6 +110,8 @@ def edit(root,book,body):
             if not was.get("video"):
                 metadata |= before!=after
         if geometry or metadata:
+            if was.get("task",{}).get("state") in {"pending","submitting"}:
+                raise ValueError(f"「{s['title']}」有待核对的视频任务，请先恢复原任务再修改分镜。")
             s.pop("clean_instruction",None)
             s.get("rsi_used",{}).pop("story",None)
             prod.clear_script(s)
@@ -124,15 +126,23 @@ def edit(root,book,body):
                                        [(t["role"],t["zh"],t["en"]) for t in script["lines"]] !=
                                        [(t["role"],t["zh"],t["en"]) for t in was["script"]["lines"]])
                 for l in prod.LANGS:
-                    def voice_copy(d):
-                        return ([(x["id"],x[l],x["direction"][l]) for x in d["lines"]],
-                                [(x["id"],x["explain"][l]) for x in d["spots"]])
-                    if voice_copy(script)!=voice_copy(was["script"]):
+                    def narration(d):
+                        return [(x["id"],x[l],x["direction"][l]) for x in d["lines"]]
+                    if narration(script)!=narration(was["script"]):
                         s.get("audio",{}).pop(l,None)
                         s.get("narration",{}).pop(l,None)
+                    elif l in s.get("audio",{}):
+                        old_explanations = {spot["id"]:spot["explain"][l] for spot in was["script"]["spots"]}
+                        unchanged = {spot["id"] for spot in script["spots"] if old_explanations.get(spot["id"]) == spot["explain"][l]}
+                        track = s["audio"][l]
+                        track["spots"] = {key:value for key,value in track.get("spots",{}).items() if key in unchanged}
                 if script["video_prompt"]!=was["script"]["video_prompt"]:
-                    for key in ("video","video_seconds","video_source","task","planned_video_seconds"):
+                    if was.get("task",{}).get("state") in {"pending","submitting"}:
+                        raise ValueError(f"「{s['title']}」有待核对的视频任务，请先恢复原任务再修改动作提示。")
+                    for key in ("video","video_seconds","video_source","video_frame","spots_frame","task","planned_video_seconds"):
                         s.pop(key,None)
+                if script["spots"] != was["script"]["spots"]:
+                    s["spot_targets"] = deepcopy(script["spots"])
             s["script"]=script
         if model!=book["tts_model"]:
             s.pop("audio",None)

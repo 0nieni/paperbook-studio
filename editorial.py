@@ -15,10 +15,15 @@ PAGE_TASK = """阅读当前页，前后页仅作判断接缝和阅读顺序的�
 regions 录入每句旁白和对白；同一气泡有多行时可整体记录，box 包含气泡尾巴及印刷底板，纯文字留适量字边。道具上的字用 prop，水印版权用 mark，教学边栏用 note。panel 为本页分镜的 1 基编号，不能确定填 0。关键无字画面也占一幕。"""
 PROFILE_TASK = """依据全书逐页摘要和原文输出资料卡 JSON：
 {"title":"","original_language":"","direction":"ltr或rtl","age":"","education":"主题及具体原页依据","style":"","glossary":"角色和专名的中英写法","summary":"前因后果","characters":[{"name":"","features":"固定可见特征","refs":[{"page":1,"box":[0,0,1,1],"view":"已可见角度"}]}]}。角色参考取原书真实所在区域，可提供多种角度，未见角度勿捏造。title 用原书正式书名。"""
+SPOT_POLICY = """按全书阅读顺序判断对象是否首次明确出现。首次出现且值得认识的对象可以介绍身份或一个可见特征。
+已出现的对象只有在本幕参与关键动作、提供线索、体现变化或支持重要比较时才可点选。讲清本幕中的动作、关系或发现。
+同一对象只选一次，人物或动物的外貌细节合入整体热点。依照当前画面与已发生的情节，按故事顺序揭晓悬念。
+真实知识表述准确，幻想情节按原书讲述。用户指定的对象和讲解优先。没有合适对象时返回空 spots。"""
 SCRIPT_TASK = """读取原文、资料卡及清图，按照技能编写仅当前场景的分镜和配音稿。输出 JSON：
 {"title":{"zh":"","en":""},"lines":[{"role":"旁白或角色名","sources":["原文ID"],"zh":"只读的中文正文","en":"English spoken text","direction":{"zh":"普通话表演指令","en":"English performance direction"}}],"video_prompt":"可直接发给 HeyGen Video 1 或 MiniMax H3 的完整英文或中文首帧动作提示，含起始构图、可见动作、结束姿势与静音","spots":[{"label":{"zh":"","en":""},"box":[左,上,右,下],"explain":{"zh":"","en":""}}],"clean_warnings":[]}。
-每个原文旁白和对白都要有对应的 sources；已有双语合用同一条。来源为当前语言时逐字保留正文，数字、次序和对话尤其要精确，不要复述相邻幕或再配额外描述。无字图可依据画面补一句简短旁白。每次说话人变化就换行，长句自然分句。至少一条双语朗读和一个清晰可点物品。每条配音使用儿童能听懂的自然语句；不在正文里写表演说明。spots 的 0~1 坐标相对清理后的 16:9 整张首帧。对照原图与清理图查残字、气泡轮廓和被改坏的脸或道具；确有问题写入 clean_warnings，出版标记和道具文字均可保留。"""
+每个原文旁白和对白都要有对应的 sources；已有双语合用同一条。来源为当前语言时逐字保留正文，数字、次序和对话尤其要精确，不要复述相邻幕或再配额外描述。无字图可依据画面补一句简短旁白。每次说话人变化就换行，长句自然分句。至少一条双语朗读。每条配音使用儿童能听懂的自然语句；不在正文里写表演说明。spots 的 0~1 坐标相对清理后的 16:9 整张首帧。对照原图与清理图查残字、气泡轮廓和被改坏的脸或道具；确有问题写入 clean_warnings，出版标记和道具文字均可保留。""" + "\n" + SPOT_POLICY
 ACTIVITY_TASK = """为这一本书生成可离线使用的双语互动 JSON。所有 zh/en 字段写同义的自然中英文，evidence 只能列给定场景 ID。
+observation 可为 null。只有关键情节存在可以指认的热点时才生成这道观察题。
 {"faq":[{"question":{"zh":"","en":""},"reply":{"zh":"","en":""},"keywords":{"zh":[""],"en":[""]},"evidence":["场景ID"]}],
 "observation":{"scene":"场景ID","spot":"该幕实际热点ID","question":{"zh":"","en":""},"hint":{"zh":"","en":""}},
 "quiz":[{"type":"关键情节","mode":"choice","question":{"zh":"","en":""},"options":[{"zh":"","en":""}],"answer":0,"hint":{"zh":"","en":""},"explain":{"zh":"","en":""},"keywords":{"zh":[""],"en":[""]},"evidence":["场景ID"]}]}。
@@ -287,11 +292,21 @@ def validate_script(raw, scene):
                              **bilingual(line), "direction":bilingual(line["direction"])})
     if not out["lines"] or covered != set(scene["sources"]):
         raise ValueError("本幕缺少朗读或原文尚未全部对应。")
-    for i,spot in enumerate(raw.get("spots",[]),1):
-        out["spots"].append({"id":f"h{i}", "box":model_box(spot["box"]), "label":bilingual(spot["label"]),
+    spots = raw.get("spots",[])
+    valid_ids = [spot["id"] for spot in spots if re.fullmatch(r"h[1-9]\d*",str(spot.get("id","")))]
+    assigned = set(valid_ids)
+    if len(assigned) != len(valid_ids):
+        raise ValueError("本幕热点 ID 不能重复。")
+    next_id = 1
+    for spot in spots:
+        sid = spot.get("id")
+        if sid not in assigned:
+            while f"h{next_id}" in assigned:
+                next_id += 1
+            sid = f"h{next_id}"
+            assigned.add(sid)
+        out["spots"].append({"id":sid, "box":model_box(spot["box"]), "label":bilingual(spot["label"]),
                              "explain":bilingual(spot["explain"])})
-    if not out["spots"]:
-        raise ValueError("本幕至少标出一个可观察的物品。")
     return out
 
 
@@ -303,7 +318,8 @@ def draft(root, book, i, before_frame=False):
     scenes, s = book["scenes"], book["scenes"][i]
     context = {"资料卡":book["profile"],"前一幕":scenes[i-1]["summary"] if i else "",
                "后一幕":scenes[i+1]["summary"] if i+1<len(scenes) else "",
-               "当前场景":scene_brief(s),"逐句原文":[r for r in book["regions"] if r["id"] in s["sources"]]}
+               "当前场景":scene_brief(s),"逐句原文":[r for r in book["regions"] if r["id"] in s["sources"]],
+               "先前剧情（按阅读顺序）":[beat["summary"] for beat in scenes[:i]]}
     images = []
     task = SCRIPT_TASK
     if before_frame:
@@ -325,6 +341,9 @@ def draft(root, book, i, before_frame=False):
     if s.get("redraw_lines"):
         context["已确认的逐句台词与朗读指令"] = s["redraw_lines"]
         task += "\n沿用已确认的逐句台词，根据新首帧重新编排动作提示并定位互动道具。"
+    if "spot_targets" in s:
+        context["用户确认的热点"] = s["spot_targets"]
+        task += "\n只使用用户确认的热点和讲解，并根据画面复核位置。"
     task = instructions.apply(task,book,"tts","image2video","interaction")
     def validate(raw):
         if s.get("redraw_lines"):
@@ -333,22 +352,45 @@ def draft(root, book, i, before_frame=False):
         if before_frame:
             return {"cue_plan":script,"clean_instruction":label(raw.get("clean_instruction"),"本幕清图指令")}
         return script
-    return cached_ask(root,task,context,images,signature,validate,8500)
+    script = cached_ask(root,task,context,images,signature,validate,8500)
+    if not before_frame and "spot_targets" in s:
+        return locate_spots(root,book,{**s,"script":script})
+    return script
 
 
 def locate_spots(root, book, scene):
-    script = scene["cue_plan"]
-    task = """查看最终横屏首帧，定位草稿里实际可见的可点物品，坐标相对于整张首帧。
-草稿物品未出现时，选择实际画出的、有教学意义的物品，改写名称和中英讲解。至少一个。
-返回 {"spots":[{"box":[左,上,右,下],"label":{"zh":"","en":""},"explain":{"zh":"","en":""}}]}。"""
-    context = {"本幕":scene["summary"],"教学目标":book["profile"].get("education",""),"候选物品":script["spots"]}
-    with Image.open(root/"assets"/scene["frame"]) as im:
-        return cached_ask(root,instructions.apply(task,book,"interaction"),context,[("最终首帧",im.convert("RGB"))],
-                          scene["frame"],lambda raw:validate_script({**script,"spots":raw["spots"]},scene),3000)
+    script = scene.get("cue_plan") or scene["script"]
+    candidates = scene.get("spot_targets",script["spots"])
+    if not candidates:
+        return {**script,"spots":[]}
+    task = """查看最终横屏暂停画面，只定位候选清单中真实可见的对象。候选不在画面中或无法可靠定位时省略。
+每个对象只标一次，人物与动物以整体为单位。框贴合对象，坐标相对于整张画面，左上为原点，取 0~1。
+按原样回传候选 id，不补选其他物品。没有可定位的候选时返回空 spots。
+返回 {"spots":[{"id":"候选ID","box":[左,上,右,下]}]}。"""
+    context = {"本幕":scene["summary"],"候选物品":[{k:s[k] for k in ("id","label","explain")} for s in candidates]}
+    frame = scene.get("video_frame") or scene["frame"]
+    def validate(raw):
+        boxes = {}
+        candidate_ids = {s["id"] for s in candidates}
+        for spot in raw["spots"]:
+            sid = spot["id"]
+            if sid not in candidate_ids or sid in boxes:
+                raise ValueError("热点须对应不重复的候选 ID。")
+            boxes[sid] = model_box(spot["box"])
+        return {**script,"spots":[{**s,"box":boxes[s["id"]]} for s in candidates if s["id"] in boxes]}
+    with Image.open(root/"assets"/frame) as im:
+        return cached_ask(root,instructions.apply(task,book,"interaction"),context,[("最终暂停画面",im.convert("RGB"))],
+                          frame,validate,3000)
 
 
 def keywords(value):
     return {lang:[str(x) for x in (value or {}).get(lang,[]) if str(x).strip()] for lang in ("zh","en")}
+
+
+class CrossPageEvidence(ValueError):
+    def __init__(self, index):
+        super().__init__(f"第 {index+1} 题必须引用至少两个不同原页，请对照场景的 pages 重写这道题。")
+        self.index = index
 
 
 def activities(raw, scenes):
@@ -363,11 +405,13 @@ def activities(raw, scenes):
     if not faq:
         raise ValueError("缺少故事问答。")
     ob = raw["observation"]
-    target = by_id.get(ob["scene"])
-    if not target or ob["spot"] not in {p["id"] for p in target["script"]["spots"]}:
-        raise ValueError("观察题没有指向实际可点物品。")
-    result = {"faq":faq,"observation":{"scene":ob["scene"],"spot":ob["spot"],"question":bilingual(ob["question"]),
-              "hint":bilingual(ob["hint"])},"quiz":[]}
+    result = {"faq":faq,"observation":None,"quiz":[]}
+    if ob is not None:
+        target = by_id.get(ob["scene"])
+        if not target or ob["spot"] not in {p["id"] for p in target["script"]["spots"]}:
+            raise ValueError("观察题没有指向实际可点物品。")
+        result["observation"] = {"scene":ob["scene"],"spot":ob["spot"],"question":bilingual(ob["question"]),
+                                 "hint":bilingual(ob["hint"])}
     modes = ["choice","order","choice","choice","choice","open"]
     if [q.get("mode") for q in raw["quiz"]] != modes:
         raise ValueError("六道小测的题型或数量不完整。")
@@ -383,11 +427,27 @@ def activities(raw, scenes):
             raise ValueError("排序题的答案不完整。")
         ids = evidence(q)
         if i in (2,3) and len(unique_pages)>1 and len({p["page"] for sid in ids for p in by_id[sid]["parts"]})<2:
-            raise ValueError("跨页题缺少两处不同原页的证据。")
+            raise CrossPageEvidence(i)
         result["quiz"].append({"type":str(q.get("type","")), "mode":mode, "options":options, "answer":answer,
                    "evidence":ids,"question":bilingual(q["question"]),"hint":bilingual(q["hint"]),
                    "explain":bilingual(q["explain"]),"keywords":keywords(q.get("keywords"))})
     return result
+
+
+def align_observation(book):
+    acts = book["activities"]
+    ob = acts.get("observation")
+    if ob is None or any(s["id"]==ob["scene"] and any(h["id"]==ob["spot"] for h in s["script"]["spots"])
+                         for s in book["scenes"]):
+        return
+    target = next(((s,h) for s in book["scenes"] for h in s["script"]["spots"]),None)
+    if target:
+        s,h = target
+        acts["observation"] = {"scene":s["id"],"spot":h["id"],
+            "question":{"zh":f"你能点一点画面中的“{h['label']['zh']}”吗？","en":f'Can you tap “{h["label"]["en"]}” in the picture?'},
+            "hint":h["explain"]}
+    else:
+        acts["observation"] = None
 
 
 def make_activities(root, book):
@@ -400,5 +460,40 @@ def make_activities(root, book):
     task = ACTIVITY_TASK
     if book.get("creation"):
         task += "\n将学习目标与故事动作关联。FAQ 同时覆盖预设知识点和孩子可能提出的开放好奇问题，每条都给出可回看的情节线索。"
-    return cached_ask(root,instructions.apply(task,book,"interaction"),{"资料卡":book["profile"],"全书":summaries},[],0,
-                      lambda x:activities(x,book["scenes"]),11000)
+    def validate(raw):
+        # Fix the actual question with the source text. Never attach unrelated page IDs to an answer.
+        for _ in range(2):
+            try:
+                return activities(raw,book["scenes"])
+            except CrossPageEvidence as missing:
+                i = missing.index
+                first = next((s for s in summaries if s["id"] in raw["quiz"][i]["evidence"]),summaries[0])
+                candidates = [s for s in summaries if set(first["pages"]+s["pages"]) != set(first["pages"])
+                              or len(set(first["pages"]))>1]
+                other = min(candidates,key=lambda s:(s==first,abs(summaries.index(s)-summaries.index(first))))
+                pair = [first,other] if first!=other else [first]
+                instruction = ("只重写这一道双语选择题，返回单个题目 JSON，沿用原题字段和 mode=choice。"
+                               "依据给定两页的实际台词设计问题、三个不同的答案、提示和解析。evidence 须包含列出的全部场景 ID。")
+                fixed = api.ask(instruction,{"题型":"跨页因果" if i==2 else "前后呼应",
+                                    "原题":raw["quiz"][i],"两页分镜":pair},[],2400)
+                if not isinstance(fixed,dict) or set(fixed.get("evidence") or [])!={s["id"] for s in pair}:
+                    # Build a reading-comprehension question from two different, ordered source lines.
+                    ordered = sorted(pair,key=summaries.index)
+                    quotes = next(((a,b) for a in ordered[0]["lines"] for b in ordered[-1]["lines"]
+                                   if all(a[l]!=b[l] for l in ("zh","en"))),None) if len(ordered)==2 else None
+                    if not quotes:
+                        raise ValueError("无法从两处不同的原页提取可核验的台词，请重新生成这道跨页题。")
+                    a,b = quotes
+                    options = [{"zh":f"先读到“{a['zh']}”，后来读到“{b['zh']}”。",
+                                "en":f'First we read “{a["en"]}”, then “{b["en"]}”.'},
+                               {"zh":f"先读到“{b['zh']}”，后来读到“{a['zh']}”。",
+                                "en":f'First we read “{b["en"]}”, then “{a["en"]}”.'},
+                               {"zh":"这两处读到的是完全相同的一句。","en":"Both passages say exactly the same thing."}]
+                    fixed = {"type":"跨页阅读","mode":"choice","evidence":[s["id"] for s in ordered],
+                             "question":{"zh":"回看标出的两处，哪项符合故事的讲述顺序？",
+                                         "en":"Revisit these two scenes. Which answer follows the story?"},
+                             "options":options,"answer":0,"explain":options[0],
+                             "hint":{"zh":"先听前一幕，再听后一幕。","en":"Listen to the earlier scene, then the later one."}}
+                raw["quiz"][i] = fixed
+        return activities(raw,book["scenes"])
+    return cached_ask(root,instructions.apply(task,book,"interaction"),{"资料卡":book["profile"],"全书":summaries},[],0,validate,11000)
