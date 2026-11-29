@@ -14,6 +14,7 @@ from providers import atomic, digest
 
 PDF_LOCK = RLock()
 SIZE = (1280, 720)
+CANVAS_COLOR = "#f4f2e8"
 REMOVE = {"narration", "dialogue", "bubble"}
 KINDS = REMOVE | {"prop", "mark", "note"}
 PROTECTED = ("请勿外传", "纸书智伴", "人工智能+", "仅供第")
@@ -318,7 +319,7 @@ def compose(root, scene, regions, vector=False, overrides=None):
     height = max(y + piece.height for piece, y, *_ in pieces)
     scale = min(SIZE[0] / width, SIZE[1] / height)
     shift_x, shift_y = (SIZE[0]-width*scale)/2, (SIZE[1]-height*scale)/2
-    canvas = Image.new("RGB", SIZE, "#f4f2e8")
+    canvas = Image.new("RGB", SIZE, CANVAS_COLOR)
     boxes, preserve, cursor = [], [], 0
     for piece, y, src, n in pieces:
         left, top = round(shift_x + cursor*scale), round(shift_y + y*scale)
@@ -350,6 +351,16 @@ def compose(root, scene, regions, vector=False, overrides=None):
     for b in preserve:
         pen.rectangle(b, fill=0)
     return canvas, marked, mask
+
+
+def has_canvas_padding(picture):
+    """Recognize the plain strips inserted by compose, rather than white space in the illustration."""
+    picture = picture.convert("RGB")
+    bounds = ImageChops.difference(picture, Image.new("RGB", picture.size, CANVAS_COLOR)).getbbox()
+    if bounds is None:
+        return False
+    left, top, right, bottom = bounds
+    return max(left, top, picture.width - right, picture.height - bottom) >= 4
 
 
 def character_sheet(root, profile):

@@ -197,6 +197,8 @@ function layout(view){
  }
  if(s){append(right,field("场景名",s.title,v=>s.title=v),field("这一幕发生的事",s.summary,v=>s.summary=v,true));
  if(s.art_prompt)right.append(append(node("details"),node("summary","","本幕插画提示词"),node("p","scene-art-prompt",s.art_prompt)));
+ if(s.reclean_on_refresh)right.append(node("p","notice","本幕已调整原页裁框，重新生成视频时会先重做首帧。"));
+ if(s.video_fill&&!s.video_frame)right.append(node("p","notice","重新生成视频时会用 MiniMax H3 补全角色和画面边缘。"));
  const regenerate=action(s.video?"重新生成本幕视频":s.task?.state==="pending"?"继续生成本幕视频":"生成本幕视频",()=>{
    if(!s.video || confirm("为这一幕生成一段新的 MiniMax H3 动画？"))return job("refresh_scene",s.id,"",true);
  },"primary mutating");regenerate.disabled=busy();append(right,append(node("div","actions"),regenerate));
@@ -358,8 +360,17 @@ function output(view){
  for(const [k,t] of [["clean","全书清图"],["script","全书制作稿"],["activities","生成问答与小测"],["voice","全书双语配音"],["video","全书动画"],["export","打包全书"]])row.append(jobButton(t,k));append(fine,row);
  const model=select([["qwen-audio-3.1-tts-flash","Qwen-Audio 3.1 Flash · 支持表演指令"],["qwen3-tts-flash","Qwen3 TTS Flash · Cherry 系统音色"]],b.tts_model,v=>{b.tts_model=v;mark();},"千问语音模型");
  append(fine,append(node("label","field"),"语音模型",model));sec.append(fine);view.append(sec);
- if((s.film_retry?.task?.state==="submitting"||s.task?.state==="submitting")&&!busy()){const r=node("section","editor");const input=node("input");input.placeholder="当前视频服务的任务号";
- append(r,head("恢复本幕视频任务"),input,action("关联任务号",async()=>{await req(api()+"/recover",send("POST",{scene:s.id,task:input.value}));await loadBook(b.id);}),action("确认未受理，允许重提",async()=>{
+ const interrupted=[s.film_retry?.task,s.task].find(task=>task?.state==="submitting");
+ if(interrupted&&!busy()){const r=node("section","editor");const input=node("input");input.placeholder="当前视频服务的任务号";
+ append(r,head("恢复本幕视频任务"),input);
+ if((interrupted.provider||"minimax")==="minimax"){
+   const records=node("p","hint");
+   append(r,action("查看近期未关联记录",async()=>{
+     const rows=await req(api()+"/receipts/"+encodeURIComponent(s.id));
+     records.textContent=rows.length?rows.map(x=>new Date(x.created_at*1000).toLocaleString()+" · "+x.duration+" 秒 · "+x.status+" · "+x.id).join(" / "):"近期列表没有匹配记录，请在平台确认本幕是否受理。";
+   }),records);
+ }
+ append(r,action("关联任务号",async()=>{if(!input.value.trim())throw new Error("请输入已核对的任务号。");await req(api()+"/recover",send("POST",{scene:s.id,task:input.value.trim()}));await loadBook(b.id);}),action("确认未受理，允许重提",async()=>{
  if(confirm("已在对应视频服务的作品记录中确认提交未被受理？")){await req(api()+"/recover",send("POST",{scene:s.id,task:""}));await loadBook(b.id);}}));view.append(r);}
  const full=b.edition?.partial?null:b.edition;
  const editions=[full||(b.published&&!b.published.proof&&!b.published.partial?b.published:null),b.sample_edition||(b.edition?.partial?b.edition:null)].filter(Boolean);
@@ -375,7 +386,12 @@ function output(view){
  const headRow=node("tr");for(const t of ["场景","首帧","制作稿","中文","英文","动画"])headRow.append(node("th","",t));table.append(headRow);
  for(const [i,x] of b.scenes.entries()){const tr=node("tr");tr.append(append(node("td"),action((i+1)+". "+x.title,()=>{state.tab="script";pickScene(x);},"small")));
  for(const [index,v] of [x.frame,x.script,x.audio?.zh,x.audio?.en].entries())tr.append(node("td",v?"ready":"",v?"已完成":index>=2&&b.languages&&!b.languages.includes(index===2?"zh":"en")?"未选择":"待制作"));
- tr.append(node("td",x.video?"ready":"",x.video?(x.video_source?.provider==="heygen"?"HeyGen":"MiniMax H3"):"待制作"));table.append(tr);}
+ const films={heygen:"HeyGen",minimax:"MiniMax H3",local:"原画轻微推镜"};
+ const source=x.video_source||{};
+ const why={quota:"额度用完",moderation:"模型拒绝"};
+ const status=x.video?(films[source.provider]||source.model||"已完成")+(why[source.reason]?" · "+why[source.reason]:""):
+   x.task?.state==="submitting"?"待核对回执":x.clean_review?.length&&!x.clean_approved?"待核对首帧":"待制作";
+ tr.append(node("td",x.video?"ready":"",status));table.append(tr);}
  panel.append(append(node("div","table-wrap"),table));view.append(panel);
 }
 $("save").onclick=()=>persist().catch(e=>message(e.message));

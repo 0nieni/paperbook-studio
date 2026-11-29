@@ -1,6 +1,7 @@
 from copy import deepcopy
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from threading import Event
 import unittest
 from unittest.mock import patch
 import wave
@@ -32,6 +33,21 @@ class CinemaTests(unittest.TestCase):
                        check=True, timeout=30)
         return path
 
+    def test_quota_fallback_can_compose_multiple_shots_without_cloud_receipts(self):
+        import cinema
+
+        self.scene["audio"] = {"zh": {"duration": 18}}
+        self.scene["shot_plan"] = cinema.plan(self.root,self.book,self.scene,"minimax",("zh",))
+        quota = Event()
+        quota.set()
+        with patch.object(api,"start_video",side_effect=AssertionError("unexpected video submission")):
+            motion.animate_scene(self.root,self.scene,"minimax",lambda _:None,lambda:None,quota)
+        source = self.scene["video_source"]
+        self.assertEqual((source["provider"],source["reason"]),("local","quota"))
+        self.assertGreaterEqual(len(source["shots"]),2)
+        self.assertTrue(all(shot["provider"]=="local" for shot in source["shots"]))
+        self.assertTrue((self.root/"assets"/self.scene["video"]).is_file())
+
     def test_plan_uses_longest_real_narration_and_same_approved_composition(self):
         import cinema
 
@@ -61,7 +77,7 @@ class CinemaTests(unittest.TestCase):
         saved = []
         submissions = []
         input_colors = []
-        def start(picture, prompt, seconds, auth):
+        def start(picture, prompt, seconds, auth, *, references=None, receipt=None):
             submissions.append(prompt)
             input_colors.append(picture.getpixel((picture.width//2,picture.height//2)))
             return str(len(submissions))
@@ -145,7 +161,7 @@ class CinemaTests(unittest.TestCase):
         video = self.clip("provider.mp4", "testsrc2=s=160x90:r=24:d=1")
         self.scene["shot_plan"] = cinema.plan(self.root, self.book, self.scene, "minimax", ("zh",))
         with patch.object(api, "start_video", side_effect=RuntimeError("lost response")):
-            with self.assertRaisesRegex(RuntimeError, "lost response"):
+            with self.assertRaisesRegex(ValueError, "lost response"):
                 motion.animate_scene(self.root, self.scene, "minimax", lambda _: None, lambda: None)
         recovered = deepcopy(self.scene)
         receipt = motion.receipt(recovered)
@@ -180,15 +196,15 @@ class CinemaTests(unittest.TestCase):
         Image.new("RGB", (80, 120), "purple").save(self.root / "assets" / "cast.png")
         self.scene["shot_plan"] = cinema.plan(self.root, self.book, self.scene, "minimax", ("zh",))
         self.scene["shot_plan"][0]["reference_image"] = "cast.png"
-        references = []
-        def start(picture, prompt, seconds, auth, *, reference=None):
-            references.append((picture.size, reference.size if reference else None))
-            return str(len(references))
+        captured = []
+        def start(picture, prompt, seconds, auth, *, reference=None, references=None, receipt=None):
+            captured.append((picture.size, reference.size if reference else None))
+            return str(len(captured))
         with patch.object(api, "start_video", side_effect=start), patch.object(api, "query_video", return_value={
                 "status": "succeeded", "video_url": "mock://video"}), \
                 patch.object(api, "fetch_media", return_value=clip.read_bytes()):
             motion.animate_scene(self.root, self.scene, "minimax", lambda _: None, lambda: None)
-        self.assertEqual(references, [((160, 90), (80, 120)), ((1280, 720), None)])
+        self.assertEqual(captured, [((160, 90), (80, 120)), ((1280, 720), None)])
         self.assertEqual(self.scene["video_source"]["shots"][0]["reference_image"], "cast.png")
         draft = {"frame": "accepted.png", "script": self.scene["script"], "planned_video_seconds": 4}
         plain_key, seconds, prompt = motion.render_recipe(draft, "minimax")

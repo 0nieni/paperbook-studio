@@ -303,6 +303,13 @@ def evaluate(root, book, scene):
     api.atomic(root/"assets"/frame,pixels)
     spots = verify_spots(root,book,scene,picture)
     nodes = scene_nodes(book,scene)
+    source = scene.get("video_source") or {}
+    # Original-art pans preserve the narration but cannot perform new character actions.
+    if source.get("delivery") == "local":
+        nodes = []
+    elif source.get("delivery") == "mixed":
+        animated = {node for shot in source["shots"] if shot.get("delivery")=="api" for node in shot["plot_ids"]}
+        nodes = [node for node in nodes if node["id"] in animated]
     tracks = inputs(book,scene)
     observations = {}
     issues = []
@@ -316,7 +323,7 @@ def evaluate(root, book, scene):
         cast_issues = cast_check.check(root,book,scene,frames)
         issues.extend(cast_issues)
         evidence.update(motion=report,cast_issues=cast_issues)
-        if (scene.get("video_source") or {}).get("cinematic") and length+.75 < max(track["duration"] for track in tracks):
+        if source.get("cinematic") and length+.75 < max(track["duration"] for track in tracks):
             issues.append("镜头长度不足以承载最长语种朗读，请增加镜头。")
     for lang, track in zip(book.get("languages") or ["zh","en"],tracks):
         clip = with_narration(video,root/"assets"/track["file"],length,track["duration"],cinematic=cinematic)

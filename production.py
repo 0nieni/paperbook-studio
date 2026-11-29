@@ -1,7 +1,7 @@
 """Resumable book production from PDF to independent language timelines."""
-from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from copy import deepcopy
-from threading import Lock
+from threading import Event, Lock
 import io
 import json
 import math
@@ -12,7 +12,7 @@ import time
 import uuid
 import wave
 
-from PIL import Image
+from PIL import Image, ImageChops, ImageDraw
 
 import artwork as art
 import cast_check
@@ -133,7 +133,8 @@ def artifact(root, prefix, data, ext):
 def clear_script(scene):
     for role in ("tts","image2video","interaction"):
         scene.get("rsi_used",{}).pop(role,None)
-    for key in ("script","cue_plan","redraw_lines","narration","planned_video_seconds","audio","video","video_seconds","video_source","task"):
+    for key in ("script","cue_plan","redraw_lines","narration","planned_video_seconds","audio","video","video_seconds",
+                "video_source","video_frame","spots_frame","task"):
         scene.pop(key,None)
     clear_film_review(scene)
 
@@ -183,7 +184,8 @@ def redraw_scene(root,book,sid,notice,note="",edited_prompt=None):
         design += "\n本次修改：" + note
     prompt = (f"参考随附的本幕画面，重新绘制一张 16:9 儿童绘本分镜。保持角色身份、画风与故事连续。"
               f"\n全书画风：{profile.get('style','')}\n当前场景名：{scene['title']}\n当前情节：{scene['summary']}。"
-              "\n画面干净，保留道具细节，去除旁白、对话气泡和字幕。"
+              "\n画面干净，保留道具细节及原有出版和授权标记，去除旁白、对话气泡和字幕。"
+              f"\n构图要求：{scene.get('video_fill') or '用完整插画覆盖画布，保留原画有意留下的空白。'}"
               f"\n请按家长确认的本幕提示词作画，其中本次修改优先：\n{design}")
     prompt = instructions.apply(prompt,book,"text2image")
     if book.get("quality_version",1) >= 2:
@@ -213,6 +215,10 @@ def redraw_scene(root,book,sid,notice,note="",edited_prompt=None):
     narration.update({lang:{k:v for k,v in track.items() if k!="spots"} for lang,track in scene.get("audio",{}).items()})
     if frame != scene.get("frame"):
         clear_script(scene)
+        scene.pop("reclean_on_refresh",None)
+        if picture.width * 9 == picture.height * 16 and not art.has_canvas_padding(picture):
+            scene.pop("video_fill",None)
+            scene.pop("video_character_ref",None)
         if lines:
             scene["redraw_lines"] = lines
             scene["narration"] = narration
@@ -230,6 +236,8 @@ def redraw_scene(root,book,sid,notice,note="",edited_prompt=None):
 def clean(root,book,scene,force=False):
     if scene.get("frame") and (root/"assets"/scene["frame"]).exists() and not force:
         return
+    if scene.get("task",{}).get("state") in {"submitting","pending"}:
+        raise ValueError("本幕有待核对的视频任务，请先恢复原任务，再更换首帧。")
     regions = region_set(scene,book["regions"])
     original,_,_ = art.compose(root,scene,regions)
     base,_,_ = art.compose(root,scene,regions,vector=True)
@@ -278,16 +286,40 @@ def clean(root,book,scene,force=False):
     pending=list(visible)
     scene["clean_review"]=[]
     scene.pop("clean_approved",None)
-    for attempt in range(2):
+    residual_masks = {}
+    for attempt in range(3):
         if not pending:
             break
-        fix(pending,attempt)
+        if attempt < 2:
+            fix(pending,attempt)
+        elif residual_masks:
+            for rid, mask in residual_masks.items():
+                frame = Image.composite(art.restore_print_ink(frame,mask),frame,mask)
+        else:
+            break
         apply_outlines()
         audit_task=('比较原图和清图，只检查给定目标文字、气泡边框和尾巴。清图仍看得清的残字或空泡才算残留。'
-                    '出版标记、道具文字、独立的动作速度线不计。按下列 JSON 返回 {"remaining":[{"id":"目标ID","reason":"具体残留"}]}。全部干净时返回空数组。')
+                    '检查颜色反转、倒置和边缘裁断的残笔。出版标记、道具文字、独立的动作速度线不计。'
+                    '按下列 JSON 返回 {"remaining":[{"id":"目标ID","reason":"具体残留","box":[左,上,右,下]}]}。'
+                    'box 为相对整张清图的 0~1 坐标，紧贴残字。全部干净时返回空数组。')
         result=api.ask(audit_task,{"目标":[{"id":rid,"text":r["text"],"frame_box":list(m.getbbox())}
                            for rid,(r,m) in visible.items()],"size":list(frame.size)},[("原图",original),("清图",frame)],1000)
-        remain=[e for e in result.get("remaining",[]) if isinstance(e,dict) and e.get("id") in visible]
+        if not isinstance(result.get("remaining"),list):
+            raise ValueError("未收到清图复核结果，请继续制作以重新核对本幕。")
+        remain=[e for e in result["remaining"] if isinstance(e,dict) and e.get("id") in visible]
+        residual_masks = {}
+        for entry in remain:
+            try:
+                box = art.box(entry.get("box"))
+            except (ValueError,TypeError):
+                continue
+            region_mask = visible[entry["id"]][1]
+            mask = Image.new("L",frame.size)
+            ImageDraw.Draw(mask).rectangle([round(v*n) for v,n in zip(box,frame.size*2)],fill=255)
+            mask = ImageChops.multiply(mask,region_mask)
+            if mask.getbbox():
+                previous = residual_masks.get(entry["id"])
+                residual_masks[entry["id"]] = ImageChops.lighter(previous,mask) if previous is not None else mask
         flagged = {e["id"] for e in remain}
         for rid, (region, mask) in visible.items():
             if rid not in flagged and art.colored_ink_survives(before_raster_edit, frame, mask):
@@ -357,11 +389,25 @@ def narrate(root,book,scene,lang,notice):
 
 
 def add_spot_audio(root,book,scene,lang,result,notice):
-    result["spots"] = {}
+    voices = result.setdefault("spots",{})
     for h in scene["script"]["spots"]:
+        if h["id"] in voices:
+            continue
         notice(f"{scene['title']} · {lang.upper()} 物品讲解")
-        result["spots"][h["id"]] = recording(root,h["explain"][lang],explanation_direction(lang),lang,*recording_style(book,lang))
+        voices[h["id"]] = recording(root,h["explain"][lang],explanation_direction(lang),lang,*recording_style(book,lang))
     return result
+
+
+def missing_spot_audio(scene, lang):
+    track = scene.get("audio",{}).get(lang,{})
+    return any(spot["id"] not in track.get("spots",{}) for spot in scene["script"]["spots"])
+
+
+def fill_spot_audio(root,book,scene,lang,notice):
+    if not missing_spot_audio(scene,lang):
+        return False
+    add_spot_audio(root,book,scene,lang,scene["audio"][lang],notice)
+    return True
 
 
 def synthesize(root,book,scene,lang,notice):
@@ -383,27 +429,56 @@ def faq_speech(root,book,langs,notice,save):
                 save()
 
 
+def record_spots(scene, script):
+    scene["script"] = script
+    scene.pop("cue_plan",None)
+    scene["spots_frame"] = scene.get("video_frame") or scene["frame"]
+    kept = {spot["id"] for spot in script["spots"]}
+    for track in scene.get("audio",{}).values():
+        track["spots"] = {key:value for key,value in track.get("spots",{}).items() if key in kept}
+
+
+def locate_video_spots(root, book, scene):
+    if scene.get("video_frame") and scene.get("spots_frame") != scene["video_frame"]:
+        record_spots(scene,ed.locate_spots(root,book,scene))
+        return True
+    return False
+
+
 def animate_book(root, book, scenes, notice):
-    unfinished = [scene for scene in scenes if not scene.get("video") or not (root/"assets"/scene["video"]).is_file()]
-    service = book.get("video_provider", "heygen")
-    for scene in unfinished:
+    service = book.get("video_provider","heygen")
+    unfinished, errors = [], []
+    for scene in scenes:
+        if scene.get("video") and (root/"assets"/scene["video"]).is_file():
+            try:
+                if locate_video_spots(root,book,scene):
+                    write(root,book)
+            except Exception as error:
+                errors.append(f"「{scene['title']}」热点定位 · {error}")
+            continue
         if not scene.get("frame") or not scene.get("script"):
-            raise ValueError(f"请先完成「{scene['title']}」的首帧和动作提示。")
-        review_frame(root,book,scene)
+            errors.append(f"请先完成「{scene['title']}」的首帧和动作提示。")
+            continue
+        try:
+            review_frame(root,book,scene)
+            if not scene.get("clean_review") or scene.get("clean_approved"):
+                plan_animation(root,book,scene,service)
+        except (ValueError,RuntimeError,OSError) as error:
+            errors.append(f"「{scene['title']}」动画 · {error}")
+            continue
         if scene.get("clean_review") and not scene.get("clean_approved"):
-            write(root,book)
-            raise ValueError(f"请先核对「{scene['title']}」的清图对照。")
-        plan_animation(root,book,scene,service)
-    if not unfinished:
-        return
+            errors.append(f"请先核对「{scene['title']}」的清图对照。")
+            continue
+        unfinished.append(scene)
     write(root,book)
     lock = Lock()
-    recipe_locks = {animation_lock_key(s,service):Lock() for s in unfinished}
+    quota = Event()
+    recipe_locks = {}
     def render(scene):
         draft = deepcopy(scene)
         def checkpoint():
             with lock:
-                for field in ("task", "video", "video_seconds", "video_source", "shot_plan"):
+                for field in ("task", "video", "video_seconds", "video_source", "shot_plan","video_frame"):
                     if field in draft:
                         scene[field] = deepcopy(draft[field])
                 write(root, book)
@@ -412,21 +487,25 @@ def animate_book(root, book, scenes, notice):
                 count = sum(bool(s.get("video")) for s in scenes)
                 notice(f"已完成 {count}/{len(scenes)} 幕 · {message}")
         key = animation_lock_key(draft,service)
-        with recipe_locks[key]:
-            motion.animate_scene(root, draft, service, progress, checkpoint)
+        with lock:
+            recipe_lock = recipe_locks.setdefault(key,Lock())
+        with recipe_lock:
+            motion.animate_scene(root, draft, service, progress, checkpoint,quota)
             checkpoint()
-    remaining = iter(unfinished)
+        if locate_video_spots(root,book,draft):
+            with lock:
+                record_spots(scene,draft["script"])
+                write(root,book)
     workers = 1 if service == "heygen" else 3
     with ThreadPoolExecutor(max_workers=workers) as pool:
-        active = {pool.submit(render, next(remaining)) for _ in range(min(workers, len(unfinished)))}
-        while active:
-            done, active = wait(active, return_when=FIRST_COMPLETED)
-            for completed in done:
+        active = {pool.submit(render,scene):scene for scene in unfinished}
+        for completed in as_completed(active):
+            try:
                 completed.result()
-            for _ in done:
-                next_scene = next(remaining, None)
-                if next_scene is not None:
-                    active.add(pool.submit(render, next_scene))
+            except Exception as error:
+                errors.append(f"「{active[completed]['title']}」动画 · {error}")
+    if errors:
+        raise RuntimeError(" / ".join(errors))
 
 
 def recover(root,book,sid,task):
@@ -437,12 +516,26 @@ def recover(root,book,sid,task):
         raise ValueError("这幕没有待恢复的提交。")
     if task and not re.fullmatch(r"[A-Za-z0-9_-]{1,100}",task):
         raise ValueError("任务号格式无效。")
-    journal={"id":task,"state":"pending" if task else "failed"}
     service = receipt.get("provider", "minimax")
-    journal["provider"] = service
-    if receipt.get("auth"):
-        journal["auth"] = receipt["auth"]
-    api.save_json(motion.directory_record(root,service,receipt["key"]),journal)
+    path = motion.directory_record(root,service,receipt["key"])
+    journal = {**receipt,**(json.loads(path.read_bytes()) if path.is_file() else {})}
+    local_id = journal.get("id") or motion.saved_task_id(root,journal)
+    if local_id and task and task != local_id:
+        raise ValueError("已找回本幕的原任务号，请继续制作以恢复原任务。")
+    task = local_id or task
+    if task and service=="minimax" and not local_id:
+        for receipt_path in root.parent.glob("*/cache/h3-*.json"):
+            record = json.loads(receipt_path.read_bytes())
+            if receipt_path!=path and str(record.get("id",""))==task:
+                raise ValueError("该任务号已关联其他分镜。")
+        found = api.query_video(task,journal.get("auth","subscription"))
+        if (str(found.get("id",""))!=task or found.get("model")!=api.VIDEO
+                or found.get("task_type","generation")!="generation"):
+            raise ValueError("平台记录与本幕所用模型不符。")
+    journal.update(id=task,state="pending" if task else "retry_allowed",provider=service)
+    if re.fullmatch(r"[a-f0-9]{32}",journal.get("attempt","")):
+        api.save_json(root/"cache"/f"attempt-{journal['attempt']}.json",{**journal,"scene":s["id"]})
+    api.save_json(path,journal)
     receipt.update(journal)
     if target.get("task",{}).get("key") == receipt["key"]:
         target["task"].update(journal)
@@ -586,7 +679,9 @@ def review_films(root,book,scenes,notice,*,retry=False,force=False,required=Fals
                         scene.pop("film_retry",None)
                         write(root,book)
                     raise
-                for field in ("video","video_seconds","video_source","task","animation_revision","shot_plan"):
+                if draft.get("video_frame") and locate_video_spots(root,book,draft):
+                    record_spots(scene,draft["script"])
+                for field in ("video","video_seconds","video_source","video_frame","spots_frame","task","animation_revision","shot_plan"):
                     if field in draft:
                         scene[field] = draft[field]
                 scene.pop("film_retry",None)
@@ -696,11 +791,20 @@ def make(root,book,action,sid,lang,notice,*,redraw_note="",redraw_prompt=None):
         scene = next((s for s in book["scenes"] if s["id"]==sid),None)
         if not scene:
             raise ValueError("请先选择要重新制作的分镜。")
+        if scene.get("reclean_on_refresh"):
+            revised = deepcopy(scene)
+            clean(root,{**book},revised,force=True)
+            for key in ("frame","original","clean_review"):
+                scene[key] = revised[key]
+            scene.pop("clean_approved",None)
+            scene.pop("reclean_on_refresh",None)
+            if scene.get("script"):
+                scene["cue_plan"] = scene.pop("script")
         if scene.get("film_retry"):
             errors = review_films(root,book,[scene],notice,retry=True,required=True)
         else:
             if scene.get("video"):
-                for key in ("video","video_seconds","video_source","task","planned_video_seconds"):
+                for key in ("video","video_seconds","video_source","video_frame","spots_frame","task","planned_video_seconds"):
                     scene.pop(key,None)
                 scene["animation_revision"] = uuid.uuid4().hex
                 clear_film_review(scene)
@@ -754,11 +858,16 @@ def make(root,book,action,sid,lang,notice,*,redraw_note="",redraw_prompt=None):
         return
     if action in {"all","sample"}:
         from scene_pipeline import run
-        errors = run(root,book,scenes,langs,notice)
+        errors = run(root,book,scenes,langs,notice,with_activities=action=="all")
         errors.extend(review_films(root,book,scenes,notice,retry=True))
-        if action=="all" and all(s.get("script") for s in book["scenes"]):
-            make(root,book,"activities","","",notice)
-            faq_speech(root,book,langs,notice,save)
+        if action=="all" and book.get("activities"):
+            if all(s.get("script") for s in book["scenes"]):
+                ed.align_observation({**book,"scenes":activity_scenes(root,book)})
+                save()
+            try:
+                faq_speech(root,book,langs,notice,save)
+            except (ValueError,RuntimeError,OSError) as error:
+                errors.append(f"故事问答配音 · {error}")
         if errors:
             raise RuntimeError(" / ".join(dict.fromkeys(errors)))
         make(root,book,"export",sid,"",notice)
@@ -830,8 +939,8 @@ def make(root,book,action,sid,lang,notice,*,redraw_note="",redraw_prompt=None):
                     raise ValueError(f"请先清理「{s['title']}」的首帧。")
                 if not s.get("script"):
                     prepare_bible(root,book,notice)
-                    s["script"] = ed.locate_spots(root,book,s) if s.get("cue_plan") else ed.draft(root,book,book["scenes"].index(s))
-                    s.pop("cue_plan",None)
+                    script = ed.locate_spots(root,book,s) if s.get("cue_plan") else ed.draft(root,book,book["scenes"].index(s))
+                    record_spots(s,script)
                     instructions.stamp(s,book,"tts","image2video","interaction")
             elif step=="voice":
                 if not s.get("script"):
@@ -839,6 +948,8 @@ def make(root,book,action,sid,lang,notice,*,redraw_note="",redraw_prompt=None):
                 for l in langs:
                     if l not in s.get("audio",{}):
                         synthesize(root,book,s,l,notice)
+                        save()
+                    elif fill_spot_audio(root,book,s,l,notice):
                         save()
             elif step=="video":
                 if not s.get("frame") or not s.get("script"):
@@ -852,6 +963,7 @@ def make(root,book,action,sid,lang,notice,*,redraw_note="",redraw_prompt=None):
                 if plan_animation(root,book,s,service):
                     save()
                 motion.animate_scene(root,s,service,notice,save)
+                locate_video_spots(root,book,s)
             else:
                 raise ValueError("未知的制作步骤。")
             save()

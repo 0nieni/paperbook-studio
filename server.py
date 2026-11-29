@@ -1,6 +1,7 @@
 """A loopback-only picture-book workbench. Start with python server.py --open."""
 import argparse
 from datetime import datetime, timezone
+import hashlib
 import io
 import json
 import mimetypes
@@ -10,10 +11,11 @@ from pathlib import Path
 import re
 import shutil
 import socket
+import sys
 import tempfile
 from threading import Lock, Thread
 from urllib.parse import parse_qs, quote, unquote, urlsplit
-from urllib.request import build_opener, ProxyHandler
+from urllib.request import build_opener, ProxyHandler, Request
 import uuid
 import webbrowser
 import zipfile
@@ -32,6 +34,15 @@ HOME = Path(__file__).resolve().parent
 ACTIONS = {"import","analyze","clean","reclean","script","activities","voice","video","sample","all","export","proof",
            "reel","build","redraw","redraw_scene","refresh_scene","review_film","approve_film"}
 
+def backend_build():
+    digest = hashlib.sha256()
+    for path in sorted([*HOME.glob("*.py"),*(HOME/"rsi").glob("*.py")]):
+        digest.update(path.relative_to(HOME).as_posix().encode()+b"\0"+path.read_bytes())
+    return digest.hexdigest()[:20]
+
+
+LOADED_BUILD = backend_build()
+
 
 class Studio:
     def __init__(self,data):
@@ -40,6 +51,7 @@ class Studio:
         self.guard=Lock()
         self.job_files=Lock()
         self.working=set()
+        self.updating=False
         self.rsi=StudioRSI(self.data)
         for project in data.iterdir():
             if project.is_dir() and (project/"project.json").is_file() and self.job(project)["state"]=="running":
@@ -67,6 +79,8 @@ class Studio:
         if action not in ACTIONS:
             raise ValueError("未知的制作步骤。")
         with self.guard:
+            if self.updating:
+                raise ValueError("制作台正在加载新版，请稍后继续。")
             if root in self.working:
                 raise ValueError("这本书正在制作，可在完成后执行下一步。")
             book=production.read(root)
@@ -184,6 +198,15 @@ class Studio:
 
 
 class LocalServer(ThreadingHTTPServer):
+    daemon_threads=False
+    def service_actions(self):
+        app = self.studio
+        if app.updating:
+            with app.guard:
+                if not app.working and not getattr(self,"restarting",False):
+                    self.restarting=True
+                    Thread(target=self.shutdown,daemon=True).start()
+
     def server_bind(self):
         if os.name=="nt":
             self.allow_reuse_address=False
@@ -358,7 +381,8 @@ class Handler(BaseHTTPRequestHandler):
                     z.write(providers.SKILL,"picturebook-studio/SKILL.md")
                 return self.data(mem.getvalue(),"application/zip",download="picturebook-studio.zip",head=head)
             if parts==["api","health"]:
-                return self.data({"app":"picturebook-studio","models":{brand:bool(providers.setting(*names))
+                return self.data({"app":"picturebook-studio","build":LOADED_BUILD,"installation":str(HOME),
+                    "data":str(app.data),"updating":app.updating,"models":{brand:bool(providers.setting(*names))
                     for brand,names in providers.NAMES.items()},"ffmpeg":bool(shutil.which("ffmpeg")),
                     "voices":[{"id":tone,"model":info[0],"name":info[1],"style":info[2]} for tone,info in providers.VOICES.items()]},head=head)
             if parts==["api","projects"]:
@@ -380,6 +404,19 @@ class Handler(BaseHTTPRequestHandler):
                     return self.data(app.view(root),head=head)
                 if parts[3:]==["job"]:
                     return self.data(app.job(root),head=head)
+                if len(parts)==5 and parts[3]=="receipts":
+                    book=production.read(root)
+                    scene=next((s for s in book["scenes"] if s["id"]==parts[4]),None)
+                    receipt=motion.receipt(scene.get("film_retry") or scene) if scene else None
+                    if (not receipt or receipt.get("state")!="submitting"
+                            or receipt.get("provider","minimax")!="minimax"):
+                        raise ValueError("该幕没有需要核对的 MiniMax 回执。")
+                    known = set()
+                    for path in app.data.glob("*/cache/h3-*.json"):
+                        record=json.loads(path.read_bytes())
+                        if record.get("id"):
+                            known.add(str(record["id"]))
+                    return self.data(providers.receipt_candidates({"task":receipt},known),head=head)
                 if parts[3:]==["rsi"]:
                     return self.data(app.rsi.view(root),head=head)
                 if len(parts)==5 and parts[3]=="original":
@@ -408,6 +445,15 @@ class Handler(BaseHTTPRequestHandler):
                         if (len(sub)==1 and sub[0] in {"index.html","book.js","player.js","player.css","zh.srt","en.srt","zh.vtt","en.vtt","制作稿.json"}) or (len(sub)==2 and sub[0]=="assets" and re.fullmatch(r"[\w-]+\.(?:png|wav|mp4)",sub[1])):
                             return self.file(root/"editions"/parts[3]/Path(*sub),head=head)
             raise FileNotFoundError
+        if method=="POST" and parts==["api","reload"]:
+            body=self.json_body()
+            if body.get("build")!=backend_build() or body["build"]==LOADED_BUILD:
+                raise ValueError("版本已变化，请重新启动制作台。")
+            with app.guard:
+                app.updating=True
+            return self.data({"updating":True},status=202)
+        if app.updating:
+            return self.data({"error":"新版正在接替，当前任务完成后请刷新。"},status=503)
         if method=="POST" and parts==["api","projects"]:
             return self.upload(app,parse_qs(uri.query))
         if method=="POST" and parts==["api","stories"]:
@@ -487,13 +533,23 @@ def launch():
     try:
         server=LocalServer(("127.0.0.1",a.port),Handler)
     except OSError:
+        client=build_opener(ProxyHandler({}))
         try:
-            with build_opener(ProxyHandler({})).open(url+"api/health",timeout=2) as r:
-                ours=json.load(r).get("app")=="picturebook-studio"
-        except OSError:
-            ours=False
-        if not ours:
-            raise SystemExit("端口被其他程序占用，可用 --port 指定其他本机端口。")
+            with client.open(url+"api/health",timeout=3) as r:
+                health=json.load(r)
+        except (OSError,ValueError):
+            health={}
+        if (health.get("app")!="picturebook-studio" or health.get("installation")!=str(HOME)
+                or health.get("data")!=str(a.data.resolve())):
+            message="该端口正在运行旧版制作台或其他项目。请等当前制作完成后关闭原服务，再打开这个制作台。"
+            if a.open and os.name=="nt":
+                import ctypes
+                ctypes.windll.user32.MessageBoxW(None,message,"绘本制作台",0x30)
+            raise SystemExit(message)
+        if health.get("build")!=LOADED_BUILD and not health.get("updating"):
+            req=Request(url+"api/reload",json.dumps({"build":LOADED_BUILD}).encode(),{"Content-Type":"application/json"})
+            with client.open(req,timeout=5):
+                pass
         if a.open:
             webbrowser.open(url)
         return
@@ -509,6 +565,15 @@ def launch():
         server.studio.rsi.closed.set()
         server.studio.rsi.signal.set()
         server.server_close()
+    if getattr(server,"restarting",False):
+        if server.studio.rsi.thread:
+            server.studio.rsi.thread.join()
+        args=[sys.executable,"-B",str(HOME/"server.py"),"--port",str(a.port),"--data",str(a.data.resolve())]
+        if os.name=="nt":
+            import subprocess
+            subprocess.Popen(args,creationflags=subprocess.CREATE_NO_WINDOW)
+        else:
+            os.execv(sys.executable,args)
 
 if __name__=="__main__":
     launch()

@@ -43,7 +43,7 @@ function localize() {
     media[s.id] = {...track, inset:[0,0,1,1]};
     const spots = (s.interaction_spots ?? sc.spots).map(h => {
       const [x,y,r,b] = h.box;
-      sound[s.id+"-"+h.id] = track.spots[h.id];
+      sound[s.id+"-"+h.id] = track.spots?.[h.id];
       return [h.id,h.label[locale],(x+r)/2,(y+b)/2,r-x,b-y,h.explain[locale],h.source];
     });
     return {id:s.id,title:sc.title[locale],page:s.pages.join(" / "),crop:[0,0,1,1],spots,raw:s};
@@ -293,7 +293,10 @@ function renderObjects() {
   spots.replaceChildren();
   list.replaceChildren();
   $("object-answer").hidden = true;
-  $("objects-intro").textContent = state.observation ? tr("看看画面，找一找这一幕里的线索。","Look for a clue in this picture.") : tr("点一下物品，听听它的故事。","Choose an object to hear about it.");
+  $("objects-intro").textContent = shot.spots.length === 0
+    ? tr("这一幕可以继续听故事。","Keep listening to the story.")
+    : state.observation ? tr("看看画面，找一找这一幕里的线索。","Look for a clue in this picture.")
+      : tr("点一下物品，听听它的故事。","Choose an object to hear about it.");
   const [cropX, cropY, cropRight, cropBottom] = shot.crop;
   const [insetX, insetY, insetW, insetH] = media[shot.id].inset;
   for (const [id, label, x, y, width, height] of shot.spots) {

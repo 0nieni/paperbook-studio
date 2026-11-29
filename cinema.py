@@ -208,7 +208,9 @@ def motion_report(root, scene, *, minimum=.20, maximum=16.0):
         shots.append({"id": shot_id, "seconds": round(seconds, 3), "motion": round(median, 3),
                       "peak_motion": round(peak, 3), "active_fraction": round(active, 3),
                       "abrupt_fraction": round(unstable, 3), "sample_pairs": len(movement)})
-        if peak < minimum or active < .17:
+        local_pan = any(s["id"]==shot_id and s.get("video_source",{}).get("provider")=="local"
+                        for s in scene.get("shot_plan",[])) or scene.get("video_source",{}).get("provider")=="local"
+        if (peak < minimum or active < .17) and not local_pan:
             issues.append(f"{shot_id} 的实际镜头动作过少，接近静帧。")
         if peak > maximum or unstable > .28:
             issues.append(f"{shot_id} 的实际镜头位移或画面跳变过大。")

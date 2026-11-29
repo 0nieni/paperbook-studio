@@ -46,6 +46,8 @@ def publish(root,book,scenes,partial,proof=False):
     for s in scenes:
         if not s.get("frame") or not s.get("script") or (not proof and not s.get("video")) or not all(l in s.get("audio",{}) for l in enabled):
             raise ValueError(f"「{s['title']}」还缺首帧、动画或配音。")
+        if s.get("video_frame") and s.get("spots_frame") != s["video_frame"]:
+            raise ValueError(f"请先完成「{s['title']}」补全画面的热点定位。")
         if not proof and not quality.accepted(root,book,s):
             raise ValueError(f"「{s['title']}」的成片需要通过校验。")
     if not (partial or proof) and book.get("quality_version",1) >= 2:
@@ -65,12 +67,13 @@ def publish(root,book,scenes,partial,proof=False):
     files=set()
     for s in scenes:
         sc={k:s[k] for k in ("id","frame","script","audio")}
+        sc["frame"] = s.get("video_frame") or s["frame"]
         approved = quality.accepted(root,book,s)
         sc["video"]=s["video"] if approved else None
         sc["animation_model"]=(s.get("video_source") or {}).get("model",api.VIDEO) if sc["video"] else None
         sc["pages"]=list(dict.fromkeys(p["page"] for p in s["parts"]))
         model["scenes"].append(sc)
-        files.add(s["frame"])
+        files.add(sc["frame"])
         if sc["video"]:
             files.add(sc["video"])
             review = s["film_review"]

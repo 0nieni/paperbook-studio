@@ -42,6 +42,25 @@ NAMES = {"DeepSeek": ("deepseek_api", "DEEPSEEK_API_KEY"),
 class ProviderRejected(RuntimeError):
     """The provider explicitly rejected a request before returning a task."""
 
+    def __init__(self, message, code=""):
+        super().__init__(message)
+        self.code = code
+
+
+def fallback_reason(provider, code, message):
+    if provider in {"MiniMax", "MiniMax 订阅"}:
+        number = str(code or "")
+        if not number:
+            match = re.search(r"\((\d{4})\)\s*$", message)
+            number = match[1] if match else ""
+        if number in {"2056","1008"}:
+            return "quota"
+        if number in {"1026","1027"}:
+            return "moderation"
+    if provider == "HeyGen" and "free videos for this month" in message.lower():
+        return "quota"
+    return ""
+
 
 def setting(*names):
     for name in names:
@@ -97,7 +116,7 @@ def run_binary(args, **kwargs):
     return subprocess.run(args, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0), **kwargs)
 
 
-def request(provider, url, body=None, timeout=210, *, attempts=5):
+def request(provider, url, body=None, timeout=210, *, attempts=5, receipt=None):
     key = setting(*NAMES[provider])
     if not key:
         raise ValueError(f"请在 Windows 用户环境变量设置 {NAMES[provider][0]}，然后在网页重试。")
@@ -110,6 +129,9 @@ def request(provider, url, body=None, timeout=210, *, attempts=5):
             "--max-time", str(timeout), "-H", "Content-Type: application/json", "-w", "\n%{http_code}",
             "--config", "-", url]
     video = provider in {"MiniMax", "MiniMax 订阅", "HeyGen"}
+    if receipt is not None:
+        # curl writes the provider's reply even if the studio stops before saving the task id.
+        args[args.index("-w"):args.index("-w")+2] = ["-o", str(receipt), "-w", "%{http_code}"]
     for attempt in range(attempts):
         res = run_binary(args, input=cfg.encode(), capture_output=True)
         retryable = res.returncode in {6, 7, 35} or (res.returncode in {18, 28, 52, 55, 56} and (body is None or not video))
@@ -118,7 +140,8 @@ def request(provider, url, body=None, timeout=210, *, attempts=5):
             continue
         if res.returncode:
             raise RuntimeError(f"{provider} 网络连接失败（curl {res.returncode}）。请检查网络后重试。")
-        raw, status = res.stdout.rsplit(b"\n", 1)
+        raw, status = ((receipt.read_bytes(), res.stdout) if receipt is not None
+                       else res.stdout.rsplit(b"\n", 1))
         try:
             obj = json.loads(raw)
         except ValueError:
@@ -127,18 +150,22 @@ def request(provider, url, body=None, timeout=210, *, attempts=5):
         base_code = base.get("status_code", 0)
         if status.startswith(b"2") and obj.get("code") in (None, 0, "0", "") and not obj.get("error") and base_code in (0,"0",None):
             return obj
-        if (status==b"429" or (status in {b"502", b"503", b"504"} and (body is None or not video))) and attempt<attempts-1:
-            time.sleep(min(55,8*(2**attempt)))
-            continue
         err = obj.get("error") or ({"code":base_code,"message":base.get("status_msg")} if base_code else obj)
         why = str(err.get("message") or err.get("code") or "接口错误") if isinstance(err, dict) else str(err)
         why = re.sub(r"https?://\S+|data:[^\s,]*;base64,\S+|sk-[a-zA-Z0-9_-]+", "[已省略]", why.replace(key, "[已隐藏]"))
         code = str(err.get("code") or "")[:40] if isinstance(err, dict) else ""
+        if not code:
+            match = re.search(r"\((\d{4})\)\s*$",why)
+            code = match[1] if match else ""
+        if (status==b"429" and not fallback_reason(provider,code,why) or
+                status in {b"502", b"503", b"504"} and (body is None or not video)) and attempt<attempts-1:
+            time.sleep(min(55,8*(2**attempt)))
+            continue
         message = f"{provider} HTTP {status.decode()} · {code} {why[:240]}".strip()
         if provider in {"MiniMax","MiniMax 订阅"} and code=="2068":
             message += "。请在 MiniMax 控制台确认该 Key 对应的账户或订阅支持 H3 视频。"
         if status.startswith(b"4") or (status.startswith(b"2") and (base_code or obj.get("error") or obj.get("code"))):
-            raise ProviderRejected(message)
+            raise ProviderRejected(message,code)
         raise RuntimeError(message)
 
 
@@ -290,19 +317,30 @@ def minimax_provider(auth):
     return "MiniMax 订阅" if auth=="subscription" else "MiniMax"
 
 
-def start_video(picture, prompt, seconds, auth="h3", *, reference=None):
-    content = [{"type":"text","text":prompt},
-               {"type":"image_url","role":"first_frame","image_url":{"url":encode_image(picture)}}]
+def video_task_id(data):
+    if not isinstance(data,dict) or data.get("error"):
+        return ""
+    nested = data.get("task")
+    task = str(data.get("task_id") or (nested.get("id") if isinstance(nested,dict) else "") or data.get("id") or "")
+    return task if re.fullmatch(r"[A-Za-z0-9_-]{1,100}",task) else ""
+
+
+def start_video(picture, prompt, seconds, auth="h3", *, reference=None, references=None, receipt=None):
+    content = [{"type": "text", "text": prompt}]
     if reference is not None:
+        references = (reference, *(references or ()))
         content[0]["text"] = "参考图1是本幕环境与开场构图，参考图2仅约束角色外观。不要把设定图排版或角色三视图画进场景。\n" + prompt
-        content[1]["role"] = "reference_image"
-        content.append({"type":"image_url","role":"reference_image","image_url":{"url":encode_image(reference)}})
+    if references is None:
+        content.append({"type": "image_url", "role": "first_frame", "image_url": {"url": encode_image(picture)}})
+    else:
+        content.extend({"type": "image_url", "role": "reference_image", "image_url": {"url": encode_image(image)}}
+                       for image in (picture, *references))
     data = request(minimax_provider(auth), minimax_host() + "/v2/video_generation", {
         "model": VIDEO, "resolution": "768P", "duration": seconds,
-        "ratio": "adaptive" if reference is None else "16:9", "content":content, "generate_audio":False,
-    })
-    task = str(data.get("task_id") or data.get("task", {}).get("id") or "")
-    if not re.fullmatch(r"[\w-]+", task):
+        "ratio": "adaptive" if references is None else "16:9", "generate_audio": False, "content": content,
+    }, receipt=receipt)
+    task = video_task_id(data)
+    if not task:
         raise ValueError("H3 已响应但没有返回任务号，请核对 MiniMax 的任务记录。")
     return task
 
@@ -312,6 +350,16 @@ def query_video(task_id, auth="h3"):
         raise ValueError("H3 任务号无效。")
     result = request(minimax_provider(auth), minimax_host() + "/v2/query/video_generation/" + task_id)
     return result.get("task", result)
+
+
+def receipt_candidates(scene, known):
+    receipt = scene["task"]
+    auth = receipt.get("auth","subscription")
+    reply = request(minimax_provider(auth),minimax_host()+"/v2/query/video_generation?page_num=1&page_size=100")
+    submitted = receipt.get("submitted_at")
+    return [{k:item.get(k) for k in ("id","created_at","duration","status")}
+            for item in reply["items"] if item.get("model")==VIDEO and item.get("task_type")=="generation"
+            and item.get("id") not in known and (not submitted or abs(item["created_at"]-submitted)<=600)]
 
 
 def start_heygen(picture, prompt, seconds, *, reference=None):
